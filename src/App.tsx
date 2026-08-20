@@ -10,9 +10,13 @@ type SplitMode = 'full' | 'equal' | 'by-item'
 type UserAccount = {
   id: string
   name: string
-  password: string
+  passwordHash: string
   role: Role
   enabled: boolean
+}
+
+type LegacyUserAccount = UserAccount & {
+  password?: string
 }
 
 type RestaurantSettings = {
@@ -88,7 +92,7 @@ const STORAGE_KEYS = {
   subscription: 'pos.subscription',
 } as const
 
-const defaultUsers: UserAccount[] = [
+const defaultUsersSeed: Array<Omit<UserAccount, 'passwordHash'> & { password: string }> = [
   { id: 'u-manager', name: 'manager', password: 'manager123', role: 'manager', enabled: true },
   { id: 'u-waiter', name: 'waiter', password: 'waiter123', role: 'waiter', enabled: true },
   { id: 'u-cashier', name: 'cashier', password: 'cashier123', role: 'cashier', enabled: true },
@@ -149,6 +153,40 @@ const safeParse = <T,>(value: string | null, fallback: T): T => {
   }
 }
 
+const hashPassword = async (password: string): Promise<string> => {
+  const encoded = new TextEncoder().encode(password)
+  const hashBuffer = await crypto.subtle.digest('SHA-256', encoded)
+  const hashArray = Array.from(new Uint8Array(hashBuffer))
+  return hashArray.map((value) => value.toString(16).padStart(2, '0')).join('')
+}
+
+const initializeUsers = async (storedUsersRaw: string | null): Promise<UserAccount[]> => {
+  const storedUsers = safeParse<LegacyUserAccount[]>(storedUsersRaw, [])
+  const sourceUsers = storedUsers.length > 0 ? storedUsers : defaultUsersSeed
+
+  return Promise.all(
+    sourceUsers.map(async (user) => {
+      if ('passwordHash' in user && user.passwordHash) {
+        return {
+          id: user.id,
+          name: user.name,
+          passwordHash: user.passwordHash,
+          role: user.role,
+          enabled: user.enabled,
+        }
+      }
+
+      return {
+        id: user.id,
+        name: user.name,
+        passwordHash: await hashPassword(user.password ?? ''),
+        role: user.role,
+        enabled: user.enabled,
+      }
+    }),
+  )
+}
+
 const roundCurrency = (value: number): number => Math.round(value * 100) / 100
 
 const inventoryEndingStock = (item: InventoryItem): number =>
@@ -184,9 +222,8 @@ const currencyFormatter = (currency: string): Intl.NumberFormat =>
   })
 
 function App() {
-  const [users, setUsers] = useState<UserAccount[]>(() =>
-    safeParse(localStorage.getItem(STORAGE_KEYS.users), defaultUsers),
-  )
+  const [users, setUsers] = useState<UserAccount[]>([])
+  const [usersReady, setUsersReady] = useState(false)
   const [restaurant, setRestaurant] = useState<RestaurantSettings>(() =>
     safeParse(localStorage.getItem(STORAGE_KEYS.restaurant), defaultRestaurant),
   )
@@ -211,7 +248,12 @@ function App() {
 
   const [draftOrder, setDraftOrder] = useState<Record<string, number>>({})
 
-  const [userForm, setUserForm] = useState<Pick<UserAccount, 'name' | 'password' | 'role' | 'enabled'>>({
+  const [userForm, setUserForm] = useState<{
+    name: string
+    password: string
+    role: Role
+    enabled: boolean
+  }>({
     name: '',
     password: '',
     role: 'waiter',
@@ -266,8 +308,22 @@ function App() {
   const [subscriptionInput, setSubscriptionInput] = useState(subscription.expiresAt)
 
   useEffect(() => {
+    const loadUsers = async () => {
+      const loadedUsers = await initializeUsers(localStorage.getItem(STORAGE_KEYS.users))
+      setUsers(loadedUsers)
+      setUsersReady(true)
+    }
+
+    void loadUsers()
+  }, [])
+
+  useEffect(() => {
+    if (!usersReady) {
+      return
+    }
+
     localStorage.setItem(STORAGE_KEYS.users, JSON.stringify(users))
-  }, [users])
+  }, [users, usersReady])
 
   useEffect(() => {
     localStorage.setItem(STORAGE_KEYS.restaurant, JSON.stringify(restaurant))
@@ -378,13 +434,17 @@ function App() {
     setEditingInventoryId('')
   }
 
-  const handleLogin = (event: FormEvent) => {
+  const handleLogin = async (event: FormEvent) => {
     event.preventDefault()
     resetFormsMessage()
 
-    const matchedUser = users.find(
-      (user) => user.name === loginName.trim() && user.password === loginPassword,
-    )
+    if (!usersReady) {
+      setError('Users are still loading. Please try again.')
+      return
+    }
+
+    const inputHash = await hashPassword(loginPassword)
+    const matchedUser = users.find((user) => user.name === loginName.trim() && user.passwordHash === inputHash)
 
     if (!matchedUser) {
       setError('Invalid credentials.')
@@ -431,7 +491,7 @@ function App() {
     return true
   }
 
-  const handleAddOrUpdateUser = (event: FormEvent) => {
+  const handleAddOrUpdateUser = async (event: FormEvent) => {
     event.preventDefault()
     resetFormsMessage()
 
@@ -442,8 +502,8 @@ function App() {
     const name = userForm.name.trim()
     const password = userForm.password.trim()
 
-    if (!name || !password) {
-      setError('Name and password are required.')
+    if (!name) {
+      setError('Name is required.')
       return
     }
 
@@ -456,19 +516,40 @@ function App() {
     }
 
     if (editingUserId) {
+      const existingUser = users.find((user) => user.id === editingUserId)
+      if (!existingUser) {
+        setError('User not found.')
+        return
+      }
+
+      const nextPasswordHash = password ? await hashPassword(password) : existingUser.passwordHash
       setUsers((previous) =>
         previous.map((user) =>
-          user.id === editingUserId ? { ...user, ...userForm, name, password } : user,
+          user.id === editingUserId
+            ? {
+                ...user,
+                name,
+                role: userForm.role,
+                enabled: userForm.enabled,
+                passwordHash: nextPasswordHash,
+              }
+            : user,
         ),
       )
       setMessage('User updated.')
     } else {
+      if (!password) {
+        setError('Password is required for new users.')
+        return
+      }
+
+      const passwordHash = await hashPassword(password)
       setUsers((previous) => [
         ...previous,
         {
           id: `u-${crypto.randomUUID()}`,
           name,
-          password,
+          passwordHash,
           role: userForm.role,
           enabled: userForm.enabled,
         },
@@ -851,7 +932,10 @@ function App() {
       return
     }
 
-    receiptWindow.document.write(`<pre>${receipt}</pre>`)
+    receiptWindow.document.write('<!doctype html><html><body></body></html>')
+    const pre = receiptWindow.document.createElement('pre')
+    pre.textContent = receipt
+    receiptWindow.document.body.append(pre)
     receiptWindow.document.close()
     receiptWindow.focus()
     receiptWindow.print()
@@ -894,10 +978,11 @@ function App() {
                 required
               />
             </label>
-            <button type="submit">Login</button>
+            <button type="submit" disabled={!usersReady}>
+              {usersReady ? 'Login' : 'Loading users...'}
+            </button>
           </form>
 
-          <p className="hint">Default users: manager/manager123, waiter/waiter123, cashier/cashier123, developer/developer123</p>
           {subscriptionExpired && <p className="error">Subscription expired: only developer login is allowed until renewed.</p>}
           {error && <p className="error">{error}</p>}
         </section>
@@ -1199,13 +1284,14 @@ function App() {
                 />
               </label>
               <label>
-                Password
+                Password {editingUserId ? '(optional to keep current)' : ''}
                 <input
+                  type="password"
                   value={userForm.password}
                   onChange={(event) =>
                     setUserForm((previous) => ({ ...previous, password: event.target.value }))
                   }
-                  required
+                  required={!editingUserId}
                 />
               </label>
               <label>
@@ -1258,7 +1344,7 @@ function App() {
                         setEditingUserId(user.id)
                         setUserForm({
                           name: user.name,
-                          password: user.password,
+                          password: '',
                           role: user.role,
                           enabled: user.enabled,
                         })
